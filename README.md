@@ -1,6 +1,6 @@
 # AI Receptionist
 
-A voice-powered AI receptionist that screens phone calls on the owner's behalf. Built as a web app with real-time voice interaction using OpenAI's Realtime API.
+A voice-powered AI receptionist that screens phone calls on the owner's behalf. Built as a web app with real-time voice interaction using Google's Gemini Live API (`gemini-live-1`, free tier available).
 
 **Live Demo**: [ai-receptionist-production-3a52.up.railway.app](https://ai-receptionist-production-3a52.up.railway.app/)
 
@@ -15,7 +15,8 @@ The AI presents itself as the owner's "virtual friend" — warm, welcoming, and 
 ### Prerequisites
 - Python 3.11+
 - Node.js 18+
-- OpenAI API key (with Realtime API access)
+- Gemini API key (free tier: https://aistudio.google.com/apikey)
+- Optional: OpenAI API key only if you want to run the text-based evaluation harness (`eval/run_eval.py`)
 
 ### Setup
 
@@ -24,9 +25,9 @@ The AI presents itself as the owner's "virtual friend" — warm, welcoming, and 
 git clone <repo-url>
 cd AI-Receptionist
 
-# Create .env file with your OpenAI key
+# Create .env file with your Gemini key
 cp .env.example .env
-# Edit .env and set OPENAI_API_KEY=sk-...
+# Edit .env and set GEMINI_API_KEY=AIza...
 
 # Backend setup
 python3 -m venv venv
@@ -188,7 +189,7 @@ Each scenario was also tested through the live voice interface at the deployed U
 |---|---|---|
 | Backend | FastAPI (Python) | Async-native, WebSocket support, Pydantic validation |
 | Frontend | Next.js (React/TypeScript) | App Router, Tailwind CSS, static export for deployment |
-| Voice AI | OpenAI Realtime API (`gpt-realtime-2.1`) | Voice-in/voice-out in single WebSocket, lowest latency |
+| Voice AI | Gemini Live API (`gemini-live-1`) | Voice-in/voice-out in single WebSocket, free tier, multilingual, mid-session prompt updates |
 | Storage | File-based with in-memory index | Zero config for demo, hot/cold split for performance |
 | Deployment | Railway (Docker) | Single service: FastAPI serves built frontend + handles WebSocket |
 
@@ -204,7 +205,7 @@ AI-Receptionist/
 │   ├── storage.py               # File-based storage with in-memory index
 │   ├── prompts.py               # 6 call prompts + onboarding prompt + guardrails
 │   ├── screening.py             # 5-layer screening logic
-│   ├── voice_relay.py           # Browser ↔ OpenAI Realtime API WebSocket relay
+│   ├── voice_relay.py           # Browser ↔ Gemini Live API WebSocket relay
 │   ├── dashboard_broadcaster.py # Live WebSocket updates to dashboard
 │   ├── requirements.txt
 │   └── routers/

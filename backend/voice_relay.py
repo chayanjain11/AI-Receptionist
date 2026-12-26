@@ -1,17 +1,20 @@
-"""WebSocket relay between browser and OpenAI Realtime API.
+"""WebSocket relay between browser and Google Gemini Live API.
 
-Voice pipeline: Browser ↔ FastAPI (/ws/voice) ↔ OpenAI Realtime API.
+Voice pipeline: Browser ↔ FastAPI (/ws/voice) ↔ Gemini Live (gemini-live-1).
 The server intercepts events for prompt swapping, call logging, and type detection.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import ssl
 import time
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 import websockets
 from fastapi import WebSocket, WebSocketDisconnect
@@ -32,8 +35,100 @@ from backend.storage import storage
 
 logger = logging.getLogger(__name__)
 
-OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1"
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+GEMINI_LIVE_URL = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+GEMINI_LIVE_MODEL = "gemini-live-1"
+# Browser captures 24kHz mono PCM16; Gemini resamples if needed and always outputs 24kHz.
+INPUT_AUDIO_MIME_TYPE = "audio/pcm;rate=24000"
+# 100ms of silence, sent occasionally so long calls don't hit the 120s inactivity timeout.
+_SILENCE_CHUNK_B64 = base64.b64encode(b"\x00" * (2400 * 2)).decode("ascii")
+_KEEPALIVE_INTERVAL_S = 90
+
+
+def _get_api_key() -> str:
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def _gemini_ws_url(api_key: str) -> str:
+    return f"{GEMINI_LIVE_URL}?key={quote(api_key, safe='')}"
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Build an SSL context with a working CA bundle.
+
+    macOS python.org installs often lack the default CA file, which causes
+    `CERTIFICATE_VERIFY_FAILED` when connecting to the Gemini Live API.
+    """
+    try:
+        import certifi  # type: ignore
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+
+    for cafile in (
+        "/etc/ssl/cert.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+        "/usr/local/etc/openssl/cert.pem",
+    ):
+        if os.path.exists(cafile):
+            return ssl.create_default_context(cafile=cafile)
+
+    return ssl.create_default_context()
+
+
+def _sanitize_schema(schema: dict) -> dict:
+    """Strip JSON Schema keys unsupported by Gemini's FunctionDeclaration Schema.
+
+    Gemini objects accept arbitrary properties by default, so OpenAPI's
+    ``additionalProperties`` is both unnecessary and rejected with 1007.
+    """
+    cleaned = {k: v for k, v in schema.items() if k != "additionalProperties"}
+    if isinstance(cleaned.get("properties"), dict):
+        cleaned["properties"] = {
+            key: _sanitize_schema(value) if isinstance(value, dict) else value
+            for key, value in cleaned["properties"].items()
+        }
+    if isinstance(cleaned.get("items"), dict):
+        cleaned["items"] = _sanitize_schema(cleaned["items"])
+    return cleaned
+
+
+def _gemini_tools(tools: list[dict]) -> list[dict]:
+    """Convert OpenAI-style function definitions to Gemini functionDeclarations."""
+    declarations = []
+    for tool in tools:
+        decl = {k: v for k, v in tool.items() if k != "type"}
+        if isinstance(decl.get("parameters"), dict):
+            decl["parameters"] = _sanitize_schema(decl["parameters"])
+        # Blocking keeps turn-taking close to the original Realtime flow: the
+        # model pauses until our backend sends the tool response.
+        decl["behavior"] = "BLOCKING"
+        declarations.append(decl)
+    return declarations
+
+
+def _setup_message(prompt: str, tools: list[dict]) -> dict:
+    declarations = _gemini_tools(tools)
+    setup: dict = {
+        "model": f"models/{GEMINI_LIVE_MODEL}",
+        "generationConfig": {"responseModalities": ["AUDIO"]},
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "systemInstruction": {"parts": [{"text": prompt}]},
+        "realtimeInputConfig": {
+            "automaticActivityDetection": {
+                "prefixPaddingMs": 300,
+                "silenceDurationMs": 800,
+            }
+        },
+        "contextWindowCompression": {"slidingWindow": {}},
+    }
+    if declarations:
+        setup["tools"] = {"functionDeclarations": declarations}
+    return {"setup": setup}
 
 
 @dataclass
@@ -57,9 +152,12 @@ class CallState:
     caller_transcript_buffer: str = ""
     call_id: int | None = None
     is_scammer: bool = False
-    function_call_name: str = ""
-    function_call_args: str = ""
-    function_call_id: str = ""
+
+
+def _close_error_reason(exc: websockets.ConnectionClosed) -> str:
+    code = exc.rcvd.code if exc.rcvd else "unknown"
+    reason = (exc.rcvd.reason if exc.rcvd else "") or str(exc)
+    return f"Gemini Live closed the connection (code {code}): {reason}"
 
 
 async def voice_websocket(browser_ws: WebSocket) -> None:
@@ -159,218 +257,278 @@ async def voice_websocket(browser_ws: WebSocket) -> None:
                 context += f"{'Caller' if turn.role == 'caller' else 'AI'}: {turn.text}\n"
             prompt = prompt + context
 
-    # --- Connect to OpenAI Realtime API ---
-    if not OPENAI_API_KEY:
-        await browser_ws.send_json({"type": "error", "message": "OPENAI_API_KEY not configured"})
+    # --- Connect to Gemini Live API ---
+    api_key = _get_api_key()
+    if not api_key:
+        await browser_ws.send_json({"type": "error", "message": "GEMINI_API_KEY not configured"})
         await browser_ws.close()
         return
 
     try:
-        openai_ws = await websockets.connect(
-            OPENAI_REALTIME_URL,
-            additional_headers={
-                "Authorization": f"Bearer {OPENAI_API_KEY}",
-            },
+        gemini_ws = await websockets.connect(
+            _gemini_ws_url(api_key),
+            ssl=_build_ssl_context(),
+            max_size=None,
         )
     except Exception as e:
-        logger.error("Failed to connect to OpenAI: %s", e)
-        await browser_ws.send_json({"type": "error", "message": f"Failed to connect to OpenAI: {e}"})
+        logger.exception("Failed to connect to Gemini Live: %s", e)
+        await browser_ws.send_json({"type": "error", "message": f"Failed to connect to Gemini Live: {e}"})
         await browser_ws.close()
         return
 
-    # --- Send session configuration ---
-    session_config = {
-        "type": "session.update",
-        "session": {
-            "type": "realtime",
-            "instructions": prompt,
-            "output_modalities": ["audio"],
-            "audio": {
-                "input": {
-                    "format": {"type": "audio/pcm", "rate": 24000},
-                    "transcription": {"model": "whisper-1"},
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "threshold": 0.85,
-                        "prefix_padding_ms": 300,
-                        "silence_duration_ms": 900,
-                    },
-                },
-                "output": {
-                    "format": {"type": "audio/pcm", "rate": 24000},
-                    "voice": "shimmer",
-                },
-            },
-            "tools": tools,
-            "tool_choice": "auto",
-        },
-    }
-    await openai_ws.send(json.dumps(session_config))
+    # --- Send setup and wait for setupComplete ---
+    try:
+        await gemini_ws.send(json.dumps(_setup_message(prompt, tools)))
+        setup_raw = await asyncio.wait_for(gemini_ws.recv(), timeout=20)
+        setup_reply = json.loads(setup_raw)
+    except asyncio.TimeoutError:
+        logger.error("Gemini Live setup timed out")
+        await browser_ws.send_json({"type": "error", "message": "Gemini Live setup timed out"})
+        await gemini_ws.close()
+        await browser_ws.close()
+        return
+    except websockets.ConnectionClosed as e:
+        message = _close_error_reason(e)
+        logger.error("Gemini Live closed during setup: %s", message)
+        await browser_ws.send_json({"type": "error", "message": message})
+        await browser_ws.close()
+        return
+    except Exception as e:
+        logger.exception("Gemini Live setup failed: %s", e)
+        await browser_ws.send_json({"type": "error", "message": f"Gemini Live setup failed: {e}"})
+        try:
+            await gemini_ws.close()
+        except Exception:
+            pass
+        await browser_ws.close()
+        return
 
-    # Trigger the AI to speak first (greet the caller / start onboarding)
-    await openai_ws.send(json.dumps({"type": "response.create"}))
+    if "setupComplete" not in setup_reply:
+        detail = setup_reply.get("error") or setup_reply
+        logger.error("Gemini Live setup rejected: %s", detail)
+        await browser_ws.send_json({"type": "error", "message": f"Gemini Live setup failed: {detail}"})
+        try:
+            await gemini_ws.close()
+        except Exception:
+            pass
+        await browser_ws.close()
+        return
+
+    # Trigger the AI's initial greeting (Gemini speaks first).
+    trigger = (
+        "[Onboarding session started. Greet the owner warmly and begin Step 1.]"
+        if state.mode == "onboarding"
+        else "[A phone call has started. Greet the caller warmly now.]"
+    )
+    try:
+        await gemini_ws.send(json.dumps({"realtimeInput": {"text": trigger}}))
+    except Exception as e:
+        logger.exception("Failed to start Gemini greeting: %s", e)
+        await browser_ws.send_json({"type": "error", "message": f"Failed to start voice session: {e}"})
+        try:
+            await gemini_ws.close()
+        except Exception:
+            pass
+        await browser_ws.close()
+        return
 
     await browser_ws.send_json({"type": "status", "status": "connected"})
 
     # --- Run bidirectional relay ---
     try:
         await asyncio.gather(
-            _relay_browser_to_openai(browser_ws, openai_ws, state),
-            _relay_openai_to_browser(browser_ws, openai_ws, state),
+            _relay_browser_to_gemini(browser_ws, gemini_ws, state),
+            _relay_gemini_to_browser(browser_ws, gemini_ws, state),
         )
+    except WebSocketDisconnect:
+        logger.info("Voice session ended: browser disconnected")
+    except websockets.ConnectionClosed as e:
+        message = _close_error_reason(e)
+        logger.exception("Voice session ended: %s", message)
+        if e.rcvd and e.rcvd.code not in (1000, 1001):
+            try:
+                await browser_ws.send_json({"type": "error", "message": message})
+            except Exception:
+                pass
     except Exception as e:
-        logger.info("Voice session ended: %s", e)
+        logger.exception("Voice session ended with error: %s", e)
+        try:
+            await browser_ws.send_json({"type": "error", "message": f"Voice session error: {e}"})
+        except Exception:
+            pass
     finally:
         await _finalize_call(state)
         try:
-            await openai_ws.close()
+            await gemini_ws.close()
         except Exception:
             pass
 
 
-async def _relay_browser_to_openai(
+async def _relay_browser_to_gemini(
     browser_ws: WebSocket,
-    openai_ws: websockets.WebSocketClientProtocol,
+    gemini_ws: websockets.WebSocketClientProtocol,
     state: CallState,
 ) -> None:
-    """Forward audio from browser to OpenAI."""
-    try:
-        while True:
-            data = await browser_ws.receive_json()
-            msg_type = data.get("type", "")
+    """Forward audio and UI signals from browser to Gemini Live."""
+    while True:
+        try:
+            data = await asyncio.wait_for(browser_ws.receive_json(), timeout=_KEEPALIVE_INTERVAL_S)
+        except asyncio.TimeoutError:
+            # Gemini closes idle sessions after 120s (even ping/pong doesn't reset it).
+            await gemini_ws.send(json.dumps({
+                "realtimeInput": {
+                    "audio": {"data": _SILENCE_CHUNK_B64, "mimeType": INPUT_AUDIO_MIME_TYPE}
+                }
+            }))
+            continue
 
-            if msg_type == "audio_data":
-                await openai_ws.send(json.dumps({
-                    "type": "input_audio_buffer.append",
-                    "audio": data["audio"],
-                }))
+        msg_type = data.get("type", "")
 
-            elif msg_type == "contacts_complete":
-                count = data.get("count", 0)
-                await openai_ws.send(json.dumps({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{
-                            "type": "input_text",
-                            "text": f"[SYSTEM: The user has finished adding {count} contact(s) through the form. Move on to Step 3 — ask about their delivery instructions and call preferences now.]",
-                        }],
-                    },
-                }))
-                await openai_ws.send(json.dumps({"type": "response.create"}))
-                logger.info("Contacts complete signal sent to AI (%d contacts)", count)
+        if msg_type == "audio_data":
+            await gemini_ws.send(json.dumps({
+                "realtimeInput": {
+                    "audio": {"data": data["audio"], "mimeType": INPUT_AUDIO_MIME_TYPE}
+                }
+            }))
 
-            elif msg_type == "end_call":
-                logger.info("Call ended by user")
-                raise WebSocketDisconnect()
+        elif msg_type == "contacts_complete":
+            count = data.get("count", 0)
+            await gemini_ws.send(json.dumps({
+                "realtimeInput": {
+                    "text": f"[SYSTEM: The user has finished adding {count} contact(s) through the form. Move on to Step 3 — ask about their delivery instructions and call preferences now.]"
+                }
+            }))
+            logger.info("Contacts complete signal sent to AI (%d contacts)", count)
 
-    except (WebSocketDisconnect, Exception):
-        raise
+        elif msg_type == "end_call":
+            logger.info("Call ended by user")
+            raise WebSocketDisconnect()
 
 
-async def _relay_openai_to_browser(
+async def _flush_transcripts(
     browser_ws: WebSocket,
-    openai_ws: websockets.WebSocketClientProtocol,
     state: CallState,
 ) -> None:
-    """Forward audio from OpenAI to browser, intercepting events for logic."""
-    try:
-        async for raw_message in openai_ws:
-            event = json.loads(raw_message)
-            event_type = event.get("type", "")
+    """Emit accumulated caller/AI transcript chunks as single entries."""
+    if state.caller_transcript_buffer.strip():
+        text = state.caller_transcript_buffer.strip()
+        state.caller_transcript_buffer = ""
+        state.conversation_history.append(
+            ConversationTurn(role="caller", text=text, timestamp=time.time())
+        )
+        await browser_ws.send_json({
+            "type": "transcript",
+            "role": "caller",
+            "text": text,
+        })
 
-            if event_type == "response.output_audio.delta":
+    if state.ai_transcript_buffer.strip():
+        text = state.ai_transcript_buffer.strip()
+        state.ai_transcript_buffer = ""
+        state.conversation_history.append(
+            ConversationTurn(role="ai", text=text, timestamp=time.time())
+        )
+        await browser_ws.send_json({
+            "type": "transcript",
+            "role": "ai",
+            "text": text,
+        })
+
+
+async def _relay_gemini_to_browser(
+    browser_ws: WebSocket,
+    gemini_ws: websockets.WebSocketClientProtocol,
+    state: CallState,
+) -> None:
+    """Forward audio from Gemini Live to browser, intercepting events for logic."""
+    async for raw_message in gemini_ws:
+        event = json.loads(raw_message)
+
+        if "error" in event:
+            error_msg = event["error"]
+            if isinstance(error_msg, dict):
+                error_msg = error_msg.get("message", json.dumps(error_msg))
+            logger.error("Gemini Live error: %s", error_msg)
+            await browser_ws.send_json({"type": "error", "message": str(error_msg)})
+
+        if "goAway" in event:
+            logger.warning("Gemini Live GoAway: %s", event["goAway"])
+
+        if "toolCallCancellation" in event:
+            logger.info("Gemini canceled tool calls: %s", event["toolCallCancellation"])
+
+        if "toolCall" in event:
+            function_calls = event["toolCall"].get("functionCalls", [])
+            function_responses = []
+            for fc in function_calls:
+                name = fc.get("name", "")
+                args = fc.get("args") or {}
+                call_id = fc.get("id", "")
+                try:
+                    result_text = await _handle_function_call(
+                        browser_ws, gemini_ws, state, name, args, call_id
+                    )
+                except Exception as e:
+                    logger.exception("Function call %s failed: %s", name, e)
+                    result_text = json.dumps({"error": str(e)})
+                try:
+                    response_payload = json.loads(result_text)
+                except json.JSONDecodeError:
+                    response_payload = {"result": result_text}
+                function_responses.append({
+                    "id": call_id,
+                    "name": name,
+                    "response": response_payload,
+                })
+            if function_responses:
+                await gemini_ws.send(json.dumps({
+                    "toolResponse": {"functionResponses": function_responses}
+                }))
+
+        server_content = event.get("serverContent")
+        if not server_content:
+            continue
+
+        model_turn = server_content.get("modelTurn") or {}
+        for part in model_turn.get("parts") or []:
+            inline_data = part.get("inlineData")
+            if inline_data and inline_data.get("data"):
                 await browser_ws.send_json({
                     "type": "audio_data",
-                    "audio": event.get("delta", ""),
+                    "audio": inline_data["data"],
                 })
 
-            elif event_type == "response.output_audio_transcript.delta":
-                state.ai_transcript_buffer += event.get("delta", "")
+        input_transcription = server_content.get("inputTranscription") or {}
+        if input_transcription.get("text"):
+            state.caller_transcript_buffer += input_transcription["text"]
 
-            elif event_type == "response.output_audio_transcript.done":
-                transcript = event.get("transcript", state.ai_transcript_buffer)
-                if transcript:
-                    state.conversation_history.append(
-                        ConversationTurn(role="ai", text=transcript, timestamp=time.time())
-                    )
-                    await browser_ws.send_json({
-                        "type": "transcript",
-                        "role": "ai",
-                        "text": transcript,
-                    })
-                state.ai_transcript_buffer = ""
+        output_transcription = server_content.get("outputTranscription") or {}
+        if output_transcription.get("text"):
+            state.ai_transcript_buffer += output_transcription["text"]
 
-            elif event_type == "input_audio_buffer.speech_started":
-                await browser_ws.send_json({"type": "speech_started"})
+        if server_content.get("interrupted"):
+            await _flush_transcripts(browser_ws, state)
+            await browser_ws.send_json({"type": "speech_started"})
+            _update_session(state)
 
-            elif event_type == "response.output_audio.done":
-                await browser_ws.send_json({"type": "audio_done"})
-
-            elif event_type == "conversation.item.input_audio_transcription.completed":
-                transcript = event.get("transcript", "")
-                if transcript:
-                    state.conversation_history.append(
-                        ConversationTurn(role="caller", text=transcript, timestamp=time.time())
-                    )
-                    await browser_ws.send_json({
-                        "type": "transcript",
-                        "role": "caller",
-                        "text": transcript,
-                    })
-
-            elif event_type == "response.function_call_arguments.delta":
-                state.function_call_args += event.get("delta", "")
-
-            elif event_type == "response.function_call_arguments.done":
-                call_id = event.get("call_id", "")
-                name = event.get("name", state.function_call_name)
-                args_str = event.get("arguments", state.function_call_args)
-                state.function_call_name = ""
-                state.function_call_args = ""
-
-                try:
-                    args = json.loads(args_str)
-                except json.JSONDecodeError:
-                    args = {}
-
-                await _handle_function_call(browser_ws, openai_ws, state, name, args, call_id)
-
-            elif event_type == "response.output_item.added":
-                item = event.get("item", {})
-                if item.get("type") == "function_call":
-                    state.function_call_name = item.get("name", "")
-                    state.function_call_args = ""
-                    state.function_call_id = item.get("call_id", "")
-
-            elif event_type == "response.done":
-                _update_session(state)
-
-            elif event_type == "error":
-                error_msg = event.get("error", {}).get("message", "Unknown error")
-                logger.error("OpenAI error: %s", error_msg)
-                await browser_ws.send_json({"type": "error", "message": error_msg})
-
-            elif event_type == "session.updated":
-                logger.info("Session updated successfully")
-
-    except websockets.ConnectionClosed:
-        logger.info("OpenAI WebSocket closed")
-        raise
+        if server_content.get("turnComplete"):
+            await _flush_transcripts(browser_ws, state)
+            await browser_ws.send_json({"type": "audio_done"})
+            _update_session(state)
 
 
 async def _handle_function_call(
     browser_ws: WebSocket,
-    openai_ws: websockets.WebSocketClientProtocol,
+    gemini_ws: websockets.WebSocketClientProtocol,
     state: CallState,
     name: str,
     args: dict,
     call_id: str,
-) -> None:
-    """Handle a function call from the model."""
+) -> str:
+    """Handle a function call from the model and return the tool response JSON."""
     logger.info("Function call: %s(%s)", name, json.dumps(args)[:200])
     owner = storage.owner
+    result_text: str
 
     if name == "classify_caller":
         caller_type = args.get("caller_type", "")
@@ -394,7 +552,6 @@ async def _handle_function_call(
             accept_keywords = {"accept", "bypass", "pass", "connect", "forward", "allow", "yes", "want", "interested"}
             for pref_type, pref_action in owner.call_preferences.items():
                 pt_lower = pref_type.lower()
-                # Fuzzy match: "recruiters" matches "recruiter", "insurance agent" matches "insurance", etc.
                 if pt_lower in ct_lower or ct_lower in pt_lower or any(w in ct_lower for w in pt_lower.split()):
                     action_words = set(pref_action.lower().split())
                     if action_words & accept_keywords or pref_action.lower().startswith("accept") or pref_action.lower().startswith("bypass"):
@@ -410,9 +567,10 @@ async def _handle_function_call(
             state.is_bypass = True
             state.priority = "high"
             new_prompt = bypass_prompt(owner, state.caller_name or caller_type)
-            await openai_ws.send(json.dumps({
-                "type": "session.update",
-                "session": {"type": "realtime", "instructions": new_prompt},
+            await gemini_ws.send(json.dumps({
+                "contextUpdate": {
+                    "systemInstruction": {"parts": [{"text": new_prompt}]}
+                }
             }))
             reason = state.caller_name or caller_type
             await browser_ws.send_json({
@@ -426,9 +584,10 @@ async def _handle_function_call(
             if new_prompt_key != state.current_prompt_key:
                 state.current_prompt_key = new_prompt_key
                 new_prompt = get_prompt(new_prompt_key, owner)
-                await openai_ws.send(json.dumps({
-                    "type": "session.update",
-                    "session": {"type": "realtime", "instructions": new_prompt},
+                await gemini_ws.send(json.dumps({
+                    "contextUpdate": {
+                        "systemInstruction": {"parts": [{"text": new_prompt}]}
+                    }
                 }))
                 logger.info("Prompt swapped: %s -> %s", state.current_prompt_key, new_prompt_key)
 
@@ -526,16 +685,7 @@ async def _handle_function_call(
     else:
         result_text = json.dumps({"error": f"Unknown function: {name}"})
 
-    # Send function result back to OpenAI
-    await openai_ws.send(json.dumps({
-        "type": "conversation.item.create",
-        "item": {
-            "type": "function_call_output",
-            "call_id": call_id,
-            "output": result_text,
-        },
-    }))
-    await openai_ws.send(json.dumps({"type": "response.create"}))
+    return result_text
 
 
 def _update_session(state: CallState) -> None:
@@ -573,14 +723,11 @@ def _extract_message(history: list[ConversationTurn]) -> str:
     if not caller_turns:
         return ""
 
-    # Find substantive messages (not greetings/farewells)
     substantive = [t for t in caller_turns if not _is_filler(t.text) and len(t.text) > 10]
     if substantive:
-        # Pick the longest substantive message — usually the actual request
         best = max(substantive, key=lambda t: len(t.text))
         return best.text
 
-    # Fallback: combine last few caller messages
     return " ".join(t.text for t in caller_turns[-3:])
 
 

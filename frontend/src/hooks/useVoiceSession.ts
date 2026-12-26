@@ -241,7 +241,7 @@ export function useVoiceSession(options: VoiceSessionOptions = {}) {
 
       ws.onclose = () => {
         if (isActiveRef.current) {
-          setStatus("ended");
+          setStatus((prev) => (prev === "error" || prev === "blocked" ? prev : "ended"));
         }
       };
 
